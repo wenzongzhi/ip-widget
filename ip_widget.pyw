@@ -28,6 +28,7 @@ IP_COLOR = "#79d2ff"
 SUCCESS_COLOR = "#80d6a0"
 WARNING_COLOR = "#ffae83"
 MIN_WIDTH, MIN_HEIGHT = 265, 155
+TRANSPARENT_ALPHA = 0.5
 
 # Keep the same Windows state path as v0.1; use XDG state directory on Linux.
 STATE_HOME = Path(
@@ -133,6 +134,8 @@ class IPWidget:
         self.current_text = tk.StringVar(root, value=self.state.current or "--")
         self.previous_text = tk.StringVar(root, value=self.state.previous or "--")
         self.always_on_top = tk.BooleanVar(root, value=True)
+        self.transparent_mode = tk.BooleanVar(root, value=True)
+        self.apply_transparency()
         self.build_ui()
         self.build_menu()
         self.restore_position()
@@ -188,6 +191,10 @@ class IPWidget:
             label="Always on top", variable=self.always_on_top,
             command=self.toggle_topmost,
         )
+        self.menu.add_checkbutton(
+            label="Transparent mode", variable=self.transparent_mode,
+            command=self.apply_transparency,
+        )
         self.menu.add_separator()
         self.menu.add_command(label="Exit", command=self.root.destroy)
         self.root.bind("<Button-3>", self.show_menu)
@@ -200,6 +207,10 @@ class IPWidget:
 
     def toggle_topmost(self) -> None:
         self.root.attributes("-topmost", self.always_on_top.get())
+
+    def apply_transparency(self) -> None:
+        alpha = TRANSPARENT_ALPHA if self.transparent_mode.get() else 1.0
+        self.root.attributes("-alpha", alpha)
 
     def restore_position(self) -> None:
         self.root.update_idletasks()
