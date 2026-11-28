@@ -1,280 +1,190 @@
+"""Small cross-platform public IPv4 monitor (Windows / Linux desktop)."""
 
-import os
-import re
-import json
-import queue
-import threading
 import ipaddress
-import urllib.request
-from pathlib import Path
-from datetime import datetime
+import json
+import os
+import queue
+import re
+import threading
 import tkinter as tk
+import urllib.request
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from tkinter import font as tkfont, ttk
 
-INTERVAL = 300_000  # 5 minutes
-
-API_LIST = [
+REFRESH_MS = 5 * 60 * 1000
+IP_SERVICES = (
     "https://myip.ipip.net",
-    "http://ip.3322.net",
-]
+    "http://ip.3322.net",  # HTTP fallback; display only, not for security decisions.
+)
+IP_PATTERN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 
-DATA_DIR = Path(
-    os.environ.get("LOCALAPPDATA") or Path.home()
-) / "IPWidget"
+# Keep the same Windows state path as v0.1; use XDG state directory on Linux.
+STATE_HOME = Path(
+    os.environ.get("LOCALAPPDATA")
+    or os.environ.get("XDG_STATE_HOME")
+    or Path.home() / ".local" / "state"
+)
+STATE_FILE = STATE_HOME / "IPWidget" / "state.json"
 
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-STATE_FILE = DATA_DIR / "state.json"
+
+@dataclass
+class IPState:
+    current: str = ""
+    previous: str = ""
+
+    def update(self, new_ip: str) -> bool:
+        """Return True only when the observed IPv4 address changes."""
+        if new_ip == self.current:
+            return False
+        if self.current:
+            self.previous = self.current
+        self.current = new_ip
+        return True
 
 
-def load_state():
+def load_state() -> IPState:
     try:
-        return json.loads(
-            STATE_FILE.read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return {}
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        current, previous = data.get("current", ""), data.get("previous", "")
+        if not isinstance(current, str) or not isinstance(previous, str):
+            raise ValueError("Invalid state format")
+        return IPState(current, previous)
+    except (OSError, ValueError, AttributeError):
+        return IPState()
 
 
-def get_public_ip():
-    errors = []
+def save_state(state: IPState) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = STATE_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(asdict(state), indent=2), encoding="utf-8")
+    temporary.replace(STATE_FILE)  # Atomic replacement on the same filesystem.
 
-    for url in API_LIST:
+
+def extract_public_ipv4(text: str) -> str:
+    for match in IP_PATTERN.finditer(text):
         try:
-            request = urllib.request.Request(
-                url, headers={"User-Agent": "IPWidget/1.0"}
-            )
+            ip = ipaddress.IPv4Address(match.group())
+            if ip.is_global:
+                return str(ip)
+        except ipaddress.AddressValueError:
+            continue
+    raise ValueError("Response contains no public IPv4 address")
 
-            with urllib.request.urlopen(
-                request, timeout=5
-            ) as response:
-                text = response.read(512).decode(
-                    "utf-8", errors="replace"
-                )
 
-            matches = re.findall(
-                r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])",
-                text
-            )
-
-            for candidate in matches:
-                address = ipaddress.IPv4Address(candidate)
-                if address.is_global:
-                    return str(address)
-
-            raise ValueError("No public IPv4 found")
-
-        except Exception as exc:
-            errors.append(f"{url}: {exc}")
-
-    raise RuntimeError("; ".join(errors))
+def query_public_ipv4() -> str:
+    failures = []
+    for url in IP_SERVICES:
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "IPWidget/2.0"})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                body = response.read(512).decode("utf-8", errors="replace")
+            return extract_public_ipv4(body)
+        except (OSError, ValueError) as exc:
+            failures.append(f"{url}: {exc}")
+    raise RuntimeError("All IP services failed: " + "; ".join(failures))
 
 
 class IPWidget:
-
-    def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("Public IP Monitor")
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-
-        self.bg = "#17212b"
-        self.fg = "#ffffff"
-        self.muted = "#9ba9b7"
-
-        self.root.configure(bg=self.bg)
-
+    def __init__(self, root: tk.Tk):
+        self.root = root
         self.state = load_state()
-        self.current = self.state.get("current", "--")
-        self.previous = self.state.get("previous", "--")
-
-        x = self.state.get(
-            "x", self.root.winfo_screenwidth() - 290
-        )
-        y = self.state.get("y", 50)
-
-        self.root.geometry(f"265x155+{x}+{y}")
-
         self.results = queue.Queue()
-        self.checking = False
+        self.busy = False
+        self.refresh_timer = None
 
+        root.title("Public IP Monitor")
+        root.resizable(False, False)
+
+        self.current_text = tk.StringVar(value=self.state.current or "--")
+        self.previous_text = tk.StringVar(value=self.state.previous or "--")
+        self.status_text = tk.StringVar(value="等待查询")
+        self.always_on_top = tk.BooleanVar(value=False)
         self.build_ui()
-        self.build_menu()
+        root.after(0, self.refresh)
 
-        self.root.after(100, self.process_results)
-        self.root.after(500, self.schedule_refresh)
+    def build_ui(self) -> None:
+        panel = ttk.Frame(self.root, padding=12)
+        panel.grid(sticky="nsew")
 
-    def build_ui(self):
-        header = tk.Frame(self.root, bg=self.bg)
-        header.pack(fill="x", padx=12, pady=(8, 3))
+        ip_font = tkfont.nametofont("TkDefaultFont").copy()
+        ip_font.configure(size=12, weight="bold")
 
-        title = tk.Label(
-            header, text="● Public IP Monitor",
-            font=("Segoe UI", 10, "bold"),
-            bg=self.bg, fg=self.fg
+        ttk.Label(panel, text="当前 IPv4").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Label(panel, textvariable=self.current_text, font=ip_font).grid(
+            row=0, column=1, sticky="w", padx=(12, 0)
         )
-        title.pack(side="left")
-
-        close = tk.Label(
-            header, text="✕",
-            font=("Segoe UI", 11),
-            bg=self.bg, fg=self.muted,
-            cursor="hand2"
+        ttk.Label(panel, text="上一个 IPv4").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Label(panel, textvariable=self.previous_text).grid(
+            row=1, column=1, sticky="w", padx=(12, 0)
         )
-        close.pack(side="right")
-        close.bind("<Button-1>", lambda e: self.root.destroy())
-
-        for widget in (header, title):
-            widget.bind("<Button-1>", self.start_drag)
-            widget.bind("<B1-Motion>", self.drag)
-            widget.bind("<ButtonRelease-1>", self.end_drag)
-
-        tk.Label(
-            self.root, text="CURRENT IPv4",
-            font=("Segoe UI", 8),
-            bg=self.bg, fg=self.muted,
-            anchor="w"
-        ).pack(fill="x", padx=14)
-
-        self.current_label = tk.Label(
-            self.root, text=self.current,
-            font=("Consolas", 16, "bold"),
-            bg=self.bg, fg="#79d2ff",
-            anchor="w"
+        ttk.Separator(panel).grid(row=2, column=0, columnspan=2, sticky="ew", pady=6)
+        ttk.Label(panel, textvariable=self.status_text).grid(
+            row=3, column=0, sticky="w"
         )
-        self.current_label.pack(fill="x", padx=14)
+        self.refresh_button = ttk.Button(panel, text="刷新", command=self.refresh)
+        self.refresh_button.grid(row=3, column=1, sticky="e", padx=(12, 0))
+        ttk.Checkbutton(
+            panel, text="窗口置顶", variable=self.always_on_top,
+            command=self.toggle_topmost,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        tk.Label(
-            self.root, text="PREVIOUS IPv4",
-            font=("Segoe UI", 8),
-            bg=self.bg, fg=self.muted,
-            anchor="w"
-        ).pack(fill="x", padx=14)
+    def toggle_topmost(self) -> None:
+        self.root.attributes("-topmost", self.always_on_top.get())
 
-        self.previous_label = tk.Label(
-            self.root, text=self.previous,
-            font=("Consolas", 11),
-            bg=self.bg, fg=self.fg,
-            anchor="w"
-        )
-        self.previous_label.pack(fill="x", padx=14)
+    def refresh(self) -> None:
+        if self.busy:
+            return
+        if self.refresh_timer is not None:
+            self.root.after_cancel(self.refresh_timer)
+            self.refresh_timer = None
 
-        self.status = tk.Label(
-            self.root, text="Waiting...",
-            font=("Segoe UI", 8),
-            bg=self.bg, fg=self.muted,
-            anchor="w"
-        )
-        self.status.pack(fill="x", padx=14, pady=(5, 0))
+        self.busy = True
+        self.refresh_button.state(["disabled"])
+        self.status_text.set("正在查询...")
+        threading.Thread(target=self.query_worker, daemon=True).start()
+        self.root.after(100, self.receive_result)
 
-    def build_menu(self):
-        menu = tk.Menu(self.root, tearoff=False)
-        menu.add_command(
-            label="Refresh now", command=self.refresh
-        )
-        menu.add_command(
-            label="Toggle always on top",
-            command=self.toggle_topmost
-        )
-        menu.add_separator()
-        menu.add_command(
-            label="Exit", command=self.root.destroy
-        )
-
-        def show_menu(event):
-            try:
-                menu.tk_popup(event.x_root, event.y_root)
-            finally:
-                menu.grab_release()
-
-        self.root.bind("<Button-3>", show_menu)
-
-    def start_drag(self, event):
-        self.dx = event.x_root - self.root.winfo_x()
-        self.dy = event.y_root - self.root.winfo_y()
-
-    def drag(self, event):
-        x = event.x_root - self.dx
-        y = event.y_root - self.dy
-        self.root.geometry(f"+{x}+{y}")
-
-    def end_drag(self, event):
-        self.save_state()
-
-    def toggle_topmost(self):
-        current = bool(self.root.attributes("-topmost"))
-        self.root.attributes("-topmost", not current)
-
-    def save_state(self):
-        data = {
-            "current": self.current,
-            "previous": self.previous,
-            "x": self.root.winfo_x(),
-            "y": self.root.winfo_y(),
-        }
-        STATE_FILE.write_text(
-            json.dumps(data, indent=2),
-            encoding="utf-8"
-        )
-
-    def fetch_worker(self):
+    def query_worker(self) -> None:
         try:
-            ip = get_public_ip()
-            self.results.put(("success", ip))
+            self.results.put((True, query_public_ipv4()))
         except Exception as exc:
-            self.results.put(("error", str(exc)))
+            self.results.put((False, str(exc)))
 
-    def refresh(self):
-        if self.checking:
+    def receive_result(self) -> None:
+        try:
+            succeeded, value = self.results.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self.receive_result)
             return
 
-        self.checking = True
-        self.status.config(text="Checking IP...")
+        self.busy = False
+        self.refresh_button.state(["!disabled"])
+        if succeeded:
+            self.handle_ip(value)
+        else:
+            self.status_text.set("查询失败，保留上次记录")
+        self.refresh_timer = self.root.after(REFRESH_MS, self.refresh)
 
-        threading.Thread(
-            target=self.fetch_worker,
-            daemon=True
-        ).start()
+    def handle_ip(self, ip: str) -> None:
+        if self.state.update(ip):
+            self.current_text.set(self.state.current)
+            self.previous_text.set(self.state.previous or "--")
+            try:
+                save_state(self.state)
+            except OSError:
+                self.status_text.set("IP 已更新，但保存记录失败")
+                return
+        now = datetime.now().strftime("%H:%M:%S")
+        self.status_text.set(f"已检查 {now}")
 
-    def schedule_refresh(self):
-        self.refresh()
-        self.root.after(INTERVAL, self.schedule_refresh)
 
-    def process_results(self):
-        try:
-            while True:
-                status, value = self.results.get_nowait()
-                self.checking = False
-
-                if status == "success":
-                    if value != self.current:
-                        if self.current != "--":
-                            self.previous = self.current
-                        self.current = value
-
-                        self.current_label.config(text=self.current)
-                        self.previous_label.config(
-                            text=self.previous
-                        )
-                        self.save_state()
-
-                    now = datetime.now().strftime("%H:%M:%S")
-                    self.status.config(
-                        text=f"Updated {now}  |  5 min",
-                        fg="#80d6a0"
-                    )
-                else:
-                    self.status.config(
-                        text="Query failed - retry in 5 min",
-                        fg="#ffae83"
-                    )
-
-        except queue.Empty:
-            pass
-
-        self.root.after(200, self.process_results)
-
-    def run(self):
-        self.root.mainloop()
+def main() -> None:
+    root = tk.Tk()
+    IPWidget(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
-    IPWidget().run()
+    main()
