@@ -134,7 +134,7 @@ class IPWidget:
         self.current_text = tk.StringVar(root, value=self.state.current or "--")
         self.previous_text = tk.StringVar(root, value=self.state.previous or "--")
         self.always_on_top = tk.BooleanVar(root, value=True)
-        self.transparent_mode = tk.BooleanVar(root, value=True)
+        self.transparent_mode = tk.BooleanVar(root, value=False)
         self.apply_transparency()
         self.build_ui()
         self.build_menu()
